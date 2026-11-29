@@ -88,9 +88,9 @@ Each worker maintains a local top-N heap for the largest files. Local results ar
                   │  Root Scan   │
                   └──────┬───────┘
                          │
-                ┌────────▼────────┐
+                ┌────────▼─────────┐
                 │ Shared Work Queue│
-                └────────┬────────┘
+                └────────┬─────────┘
                          │
            ┌─────────────┼─────────────┐
            ▼             ▼             ▼
