@@ -20,17 +20,14 @@ Designed to be fast, predictable, and lightweight.
 - **Read-only** — scanning never modifies or deletes files
 
 ## Install
-```sh
-cargo install sizescan
-```
-OR
+
 With Rust 1.87 or newer:
 
 ```sh
-cargo install --git https://github.com/KrushnXGIT/sizescan --tag v0.2.0
+cargo install sizescan
 ```
 
-On Windows you can also download `sizescan.exe` from the [latest release](https://github.com/KrushnXGIT/sizescan/releases/latest).
+On Windows you can also download the zip with `sizescan.exe` from the [latest release](https://github.com/KrushnXGIT/sizescan/releases/latest).
 
 ## Usage
 
