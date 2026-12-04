@@ -45,8 +45,10 @@ first: the entries directly inside it, then the biggest files below it.
   -h, --help        show this help
 ";
 
-/// Width of the progress bar, in characters.
-const BAR_WIDTH: usize = 30;
+/// Width of the progress bar, in characters. Small enough that a whole progress
+/// line fits in an 80-column terminal: a longer line wraps, and `\r` can then no
+/// longer go back to its start, so old lines would pile up.
+const BAR_WIDTH: usize = 20;
 
 /// What the progress bar measures. On Windows the folder listing carries each
 /// file's length, so adding up bytes is nearly free. Elsewhere a length costs one
@@ -327,47 +329,89 @@ fn progress(scan: &Scan, stopped: Receiver<()>, started: Instant, with_bar: bool
     while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(150)) {
         tick += 1;
         let seconds = started.elapsed().as_secs_f64();
-        let line = if with_bar && !scan.counted.load(Ordering::Acquire) {
-            let found = scan.total.load(Relaxed);
-            let found = if COUNT_BYTES {
-                human(found)
-            } else {
-                count(found, "item")
-            };
-            format!(
-                "{}  counting... {found} found, {seconds:.1} s",
-                marquee(tick)
+        let line = if !with_bar {
+            scan_line(
+                scan.files.load(Relaxed),
+                scan.folders.load(Relaxed),
+                scan.bytes.load(Relaxed),
+                seconds,
             )
+        } else if !scan.counted.load(Ordering::Acquire) {
+            counting_line(tick, scan.total.load(Relaxed), seconds)
         } else {
-            let mut line = String::new();
-            if with_bar {
-                let done = if COUNT_BYTES {
-                    scan.bytes.load(Relaxed)
-                } else {
-                    scan.files.load(Relaxed) + scan.folders.load(Relaxed)
-                };
-                let total = scan.total.load(Relaxed);
-                let share = if total == 0 {
-                    1.0 // a tree with nothing in it is already done
-                } else {
-                    (done as f64 / total as f64).min(1.0)
-                };
-                line.push_str(&bar(share));
-                line.push_str("  ");
-            }
-            line.push_str(&format!(
-                "scanned {} files in {} folders, {}, {seconds:.1} s",
-                commas(scan.files.load(Relaxed)),
-                commas(scan.folders.load(Relaxed)),
-                human(scan.bytes.load(Relaxed)),
-            ));
-            line
+            let done = if COUNT_BYTES {
+                scan.bytes.load(Relaxed)
+            } else {
+                scan.files.load(Relaxed) + scan.folders.load(Relaxed)
+            };
+            bar_line(done, scan.total.load(Relaxed), seconds)
         };
-        width = width.max(line.len());
-        eprint!("\r{line:width$}");
+        // Pad with what the screen shows, not the color codes, so a shorter
+        // line fully covers a longer one.
+        let shown = visible_len(&line);
+        width = width.max(shown);
+        eprint!("\r{line}{}", " ".repeat(width - shown));
         let _ = io::stderr().flush();
     }
     eprint!("\r{:width$}\r", "");
+}
+
+/// The progress line without -p.
+fn scan_line(files: u64, folders: u64, bytes: u64, seconds: f64) -> String {
+    format!(
+        "scanned {} files in {} folders, {}, {seconds:.1} s",
+        commas(files),
+        commas(folders),
+        human(bytes),
+    )
+}
+
+/// The -p line while the tree is still being measured.
+fn counting_line(tick: usize, found: u64, seconds: f64) -> String {
+    let found = if COUNT_BYTES {
+        human(found)
+    } else {
+        count(found, "item")
+    };
+    format!(
+        "{}  counting... {found} found, {seconds:.1} s",
+        marquee(tick)
+    )
+}
+
+/// The -p line once the total is known: the bar, how far along it is, and the
+/// time. The file and folder counts wait for the report, to keep it short.
+fn bar_line(done: u64, total: u64, seconds: f64) -> String {
+    let share = if total == 0 {
+        1.0 // a tree with nothing in it is already done
+    } else {
+        (done as f64 / total as f64).min(1.0)
+    };
+    let (done, total) = if COUNT_BYTES {
+        (human(done), human(total))
+    } else {
+        (commas(done), count(total, "item"))
+    };
+    format!(
+        "{}  {:>3}%  {done} of {total}, {seconds:.1} s",
+        bar(share),
+        (share * 100.0) as u32
+    )
+}
+
+/// How many characters a line takes on screen: its color codes take none.
+fn visible_len(line: &str) -> usize {
+    let mut shown = 0;
+    let mut in_code = false;
+    for c in line.chars() {
+        match c {
+            '\x1b' => in_code = true,
+            'm' if in_code => in_code = false,
+            _ if in_code => {}
+            _ => shown += 1,
+        }
+    }
+    shown
 }
 
 /// With -p, runs before the scan starts: walks the whole tree on `threads` threads,
@@ -583,4 +627,44 @@ fn commas(n: u64) -> String {
         out.push(d);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More than any real tree holds, and a scan of nearly three hours: if the
+    /// lines fit with these, they fit.
+    const TOTAL: u64 = if COUNT_BYTES { 1 << 50 } else { 10_000_000_000 };
+    const SLOW: f64 = 9999.9;
+
+    #[test]
+    fn color_codes_take_no_room() {
+        assert_eq!(visible_len("\x1b[107mab\x1b[0m"), 2);
+        assert_eq!(visible_len(&bar(0.5)), BAR_WIDTH);
+        for tick in 0..100 {
+            assert_eq!(visible_len(&marquee(tick)), BAR_WIDTH);
+        }
+    }
+
+    #[test]
+    fn progress_lines_fit_in_80_columns() {
+        for line in [
+            scan_line(10_000_000_000, 10_000_000_000, 1 << 50, SLOW),
+            counting_line(7, TOTAL, SLOW),
+            bar_line(TOTAL - 1, TOTAL, SLOW),
+        ] {
+            let shown = visible_len(&line);
+            assert!(shown <= 80, "{shown} columns: {line:?}");
+        }
+    }
+
+    #[test]
+    fn bar_line_counts_up_to_100_percent() {
+        assert!(bar_line(0, 1000, 0.0).contains("  0%"));
+        assert!(bar_line(999, 1000, 0.0).contains(" 99%"));
+        assert!(bar_line(1000, 1000, 0.0).contains("100%"));
+        // A tree with nothing in it is already done.
+        assert!(bar_line(0, 0, 0.0).contains("100%"));
+    }
 }
