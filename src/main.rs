@@ -106,7 +106,12 @@ fn main() {
     let meta =
         fs::metadata(&opts.root).unwrap_or_else(|e| fail(&format!("{}: {e}", opts.root.display())));
     if !meta.is_dir() {
-        println!("{}  {}", human(meta.len()), opts.root.display());
+        finish(writeln!(
+            io::stdout(),
+            "{}  {}",
+            human(meta.len()),
+            opts.root.display()
+        ));
         return;
     }
     let root = std::path::absolute(&opts.root).unwrap_or_else(|_| opts.root.clone());
@@ -195,7 +200,18 @@ fn main() {
     for heap in found {
         biggest.extend(heap);
     }
-    report(&scan, &root, biggest, &opts, took);
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    finish(report(&mut out, &scan, &root, biggest, &opts, took).and_then(|()| out.flush()));
+}
+
+/// Ends quietly when the reader has gone away (`sizescan | head`), which is not
+/// an error; any other failure to write the output is.
+fn finish(written: io::Result<()>) {
+    if let Err(e) = written {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            fail(&format!("cannot write the report: {e}"));
+        }
+    }
 }
 
 /// Reads folders off the stack until every folder has been read.
@@ -434,10 +450,18 @@ fn bar(fraction: f64) -> String {
     )
 }
 
-fn report(scan: &Scan, root: &Path, biggest: Biggest, opts: &Options, took: Duration) {
+fn report(
+    out: &mut impl Write,
+    scan: &Scan,
+    root: &Path,
+    biggest: Biggest,
+    opts: &Options,
+    took: Duration,
+) -> io::Result<()> {
     let total = scan.bytes.load(Relaxed);
     let limit = if opts.top == 0 { usize::MAX } else { opts.top };
-    println!(
+    writeln!(
+        out,
         "{}: {} in {} and {}, scanned in {:.2} s on {}",
         root.display(),
         human(total),
@@ -445,11 +469,11 @@ fn report(scan: &Scan, root: &Path, biggest: Biggest, opts: &Options, took: Dura
         count(scan.folders.load(Relaxed), "folder"),
         took.as_secs_f64(),
         count(opts.threads as u64, "thread")
-    );
+    )?;
 
     let mut entries: Vec<&Entry> = scan.entries.iter().collect();
     entries.sort_by_key(|e| Reverse(e.bytes.load(Relaxed)));
-    println!("\nBiggest entries in it:");
+    writeln!(out, "\nBiggest entries in it:")?;
     for e in entries.iter().take(limit) {
         let bytes = e.bytes.load(Relaxed);
         let share = if total == 0 {
@@ -459,48 +483,52 @@ fn report(scan: &Scan, root: &Path, biggest: Biggest, opts: &Options, took: Dura
         };
         let files = e.files.load(Relaxed);
         if e.is_dir {
-            println!(
+            writeln!(
+                out,
                 "{:>10} {share:>5.1}%  {}{}  ({})",
                 human(bytes),
                 e.name,
                 std::path::MAIN_SEPARATOR,
                 count(files, "file")
-            );
+            )?;
         } else {
-            println!("{:>10} {share:>5.1}%  {}", human(bytes), e.name);
+            writeln!(out, "{:>10} {share:>5.1}%  {}", human(bytes), e.name)?;
         }
     }
     if entries.len() > limit {
         let rest: u64 = entries[limit..].iter().map(|e| e.bytes.load(Relaxed)).sum();
-        println!(
+        writeln!(
+            out,
             "{:>10}         ...plus {}",
             human(rest),
             count((entries.len() - limit) as u64, "entry")
-        );
+        )?;
     }
 
     let mut files: Vec<(u64, PathBuf)> = biggest.into_iter().map(|Reverse(f)| f).collect();
     files.sort_by(|a, b| b.cmp(a));
     files.truncate(limit);
     if !files.is_empty() {
-        println!("\nBiggest files:");
+        writeln!(out, "\nBiggest files:")?;
         for (size, path) in &files {
             let shown = path.strip_prefix(root).unwrap_or(path);
-            println!("{:>10}  {}", human(*size), shown.display());
+            writeln!(out, "{:>10}  {}", human(*size), shown.display())?;
         }
     }
 
     let unreadable = scan.unreadable.load(Relaxed);
     if unreadable > 0 {
-        println!(
+        writeln!(
+            out,
             "\n{} could not be read and {} not counted (often access denied; run as admin to include them), e.g.:",
             count(unreadable, "item"),
             if unreadable == 1 { "is" } else { "are" }
-        );
+        )?;
         for path in scan.unreadable_examples.lock().unwrap().iter() {
-            println!("  {}", path.display());
+            writeln!(out, "  {}", path.display())?;
         }
     }
+    Ok(())
 }
 
 fn parse_args() -> Result<Options, String> {
