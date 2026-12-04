@@ -20,7 +20,10 @@ Designed to be fast, predictable, and lightweight.
 - **Read-only** — scanning never modifies or deletes files
 
 ## Install
-
+```sh
+cargo install sizescan
+```
+OR
 With Rust 1.87 or newer:
 
 ```sh
