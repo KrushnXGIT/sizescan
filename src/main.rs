@@ -1,6 +1,6 @@
 //! sizescan: what takes the space under a folder, scanned on several threads.
 //!
-//! Usage: sizescan [PATH] [-j THREADS] [-n TOP]
+//! Usage: sizescan [PATH] [-j THREADS] [-n TOP] [-p]
 //!
 //! Lists the entries directly inside PATH by total size, biggest first, then the
 //! biggest files anywhere below it. It only reads: nothing is deleted.
@@ -8,6 +8,11 @@
 //! Folders go on one shared stack. Each thread takes a folder, reads it, adds its
 //! files to the totals and puts its subfolders back on the stack, so a thread that
 //! finishes a small folder picks up work from a big one.
+//!
+//! With -p, the tree is measured first and scanned second, both on several threads,
+//! so the progress bar has an exact total to measure against: the bytes of every
+//! file on Windows, where lengths come with the folder listing, and files plus
+//! folders elsewhere.
 //!
 //! Sizes are file lengths: a hard link counts once per link, and a cloud
 //! placeholder (an "online-only" OneDrive file) counts its full length.
@@ -19,27 +24,41 @@ use std::ffi::OsString;
 use std::fs::{self, DirEntry};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{self, Relaxed},
+};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, process, thread};
 
 const USAGE: &str = "\
-Usage: sizescan [PATH] [-j THREADS] [-n TOP]
+Usage: sizescan [PATH] [-j THREADS] [-n TOP] [-p]
 
 Lists what takes the space under PATH (default: the current folder), biggest
 first: the entries directly inside it, then the biggest files below it.
 
   -j, --threads N   threads to scan with (default: one per CPU core)
   -n, --top N       how many entries and files to list (default 20, 0 = all)
+  -p, --progress    measure the tree first, then scan with an exact progress bar
   -h, --help        show this help
 ";
+
+/// Width of the progress bar, in characters.
+const BAR_WIDTH: usize = 30;
+
+/// What the progress bar measures. On Windows the folder listing carries each
+/// file's length, so adding up bytes is nearly free. Elsewhere a length costs one
+/// call per file, so the counting pass only counts files and folders, which is
+/// much quicker.
+const COUNT_BYTES: bool = cfg!(windows);
 
 struct Options {
     root: PathBuf,
     threads: usize,
     top: usize,
+    progress: bool,
 }
 
 /// One entry directly inside the root; everything below it adds to its totals.
@@ -50,15 +69,21 @@ struct Entry {
     files: AtomicU64,
 }
 
+/// Folders shared by the threads that read them. Used by the scan, and by the
+/// counting pass of -p.
+struct Stack<T> {
+    queue: Mutex<Queue<T>>,
+    wake: Condvar,
+}
+
 /// Folders waiting to be read, and how many are waiting or being read.
-struct Queue {
-    folders: Vec<(PathBuf, usize)>,
+struct Queue<T> {
+    folders: Vec<T>,
     pending: usize,
 }
 
 struct Scan {
-    queue: Mutex<Queue>,
-    wake: Condvar,
+    stack: Stack<(PathBuf, usize)>,
     entries: Vec<Entry>,
     files: AtomicU64,
     folders: AtomicU64,
@@ -66,6 +91,11 @@ struct Scan {
     unreadable: AtomicU64,
     /// The first few paths that could not be read, to show as examples.
     unreadable_examples: Mutex<Vec<PathBuf>>,
+    /// Work found so far by the counting pass (only with -p): bytes if
+    /// `COUNT_BYTES`, otherwise files plus folders.
+    total: AtomicU64,
+    /// Set when the counting pass has walked the whole tree.
+    counted: AtomicBool,
 }
 
 /// The biggest files seen so far, smallest on top so it is the one dropped.
@@ -115,17 +145,15 @@ fn main() {
     }
 
     let scan = Scan {
-        queue: Mutex::new(Queue {
-            pending: folders.len(),
-            folders,
-        }),
-        wake: Condvar::new(),
+        stack: Stack::new(folders),
         entries,
         files: AtomicU64::new(0),
         folders: AtomicU64::new(1),
         bytes: AtomicU64::new(0),
         unreadable: AtomicU64::new(0),
         unreadable_examples: Mutex::new(Vec::new()),
+        total: AtomicU64::new(0),
+        counted: AtomicBool::new(false),
     };
     for path in &unreadable {
         scan.cannot_read(path);
@@ -137,10 +165,21 @@ fn main() {
 
     // Dropping `stop` tells the progress line to clear itself right away.
     let (stop, stopped) = mpsc::channel::<()>();
-    let show_progress = io::stderr().is_terminal();
+    // -p is an explicit ask, so it draws even where the terminal is not detected:
+    // the older terminals of Git Bash can fool the check. Without -p the plain
+    // progress line still shows only on a terminal.
+    let show_progress = opts.progress || io::stderr().is_terminal();
+    let bar_on = opts.progress;
     let found: Vec<Biggest> = thread::scope(|s| {
         let scan = &scan;
-        let ticker = show_progress.then(|| s.spawn(move || progress(scan, stopped, started)));
+        let root = &root;
+        let ticker =
+            show_progress.then(|| s.spawn(move || progress(scan, stopped, started, bar_on)));
+        // With -p the whole tree is measured first, while the ticker shows that
+        // something is happening. The scan starts once the total is known.
+        if bar_on {
+            count_total(scan, root, opts.threads);
+        }
         let workers: Vec<_> = (0..opts.threads)
             .map(|_| s.spawn(move || work(scan, opts.top)))
             .collect();
@@ -159,37 +198,57 @@ fn main() {
     report(&scan, &root, biggest, &opts, took);
 }
 
-/// Takes folders off the stack until every folder has been read.
+/// Reads folders off the stack until every folder has been read.
 fn work(scan: &Scan, top: usize) -> Biggest {
     let mut biggest = Biggest::new();
-    loop {
-        let (folder, group) = {
-            let mut queue = scan.queue.lock().unwrap();
-            loop {
-                if let Some(job) = queue.folders.pop() {
-                    break job;
+    scan.stack
+        .drain(|(folder, group)| scan.read_folder(&folder, group, &mut biggest, top));
+    biggest
+}
+
+impl<T> Stack<T> {
+    fn new(folders: Vec<T>) -> Self {
+        Stack {
+            queue: Mutex::new(Queue {
+                pending: folders.len(),
+                folders,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Takes folders off the stack until every folder has been read. `read` reads
+    /// one and returns its subfolders, which go back on the stack.
+    fn drain(&self, mut read: impl FnMut(T) -> Vec<T>) {
+        loop {
+            let folder = {
+                let mut queue = self.queue.lock().unwrap();
+                loop {
+                    if let Some(folder) = queue.folders.pop() {
+                        break folder;
+                    }
+                    if queue.pending == 0 {
+                        return;
+                    }
+                    queue = self.wake.wait(queue).unwrap();
                 }
-                if queue.pending == 0 {
-                    return biggest;
-                }
-                queue = scan.wake.wait(queue).unwrap();
+            };
+
+            let subfolders = read(folder);
+
+            let mut queue = self.queue.lock().unwrap();
+            let added = subfolders.len();
+            queue.pending += added;
+            queue.pending -= 1;
+            queue.folders.extend(subfolders);
+            let finished = queue.pending == 0;
+            drop(queue);
+            // Wake the threads waiting for work, or let them all see that there is none left.
+            if finished || added > 1 {
+                self.wake.notify_all();
+            } else if added == 1 {
+                self.wake.notify_one();
             }
-        };
-
-        let subfolders = scan.read_folder(&folder, group, &mut biggest, top);
-
-        let mut queue = scan.queue.lock().unwrap();
-        let added = subfolders.len();
-        queue.pending += added;
-        queue.pending -= 1;
-        queue.folders.extend(subfolders);
-        let finished = queue.pending == 0;
-        drop(queue);
-        // Wake the threads waiting for work, or let them all see that there is none left.
-        if finished || added > 1 {
-            scan.wake.notify_all();
-        } else if added == 1 {
-            scan.wake.notify_one();
         }
     }
 }
@@ -257,21 +316,122 @@ impl Scan {
 }
 
 /// Rewrites one line on stderr with the running totals until the scan is done.
-fn progress(scan: &Scan, stopped: Receiver<()>, started: Instant) {
+///
+/// With `with_bar` (-p) the line starts with a bar. The whole tree is measured
+/// before the scan starts (`count_total`): while that runs a block slides along
+/// the bar and the line says how much has been found so far. Once the total is
+/// known the bar fills as the scan does the work, so it is exact.
+fn progress(scan: &Scan, stopped: Receiver<()>, started: Instant, with_bar: bool) {
     let mut width = 0;
+    let mut tick = 0;
     while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(150)) {
-        let line = format!(
-            "scanned {} files in {} folders, {}, {:.1} s",
-            commas(scan.files.load(Relaxed)),
-            commas(scan.folders.load(Relaxed)),
-            human(scan.bytes.load(Relaxed)),
-            started.elapsed().as_secs_f64()
-        );
+        tick += 1;
+        let seconds = started.elapsed().as_secs_f64();
+        let line = if with_bar && !scan.counted.load(Ordering::Acquire) {
+            let found = scan.total.load(Relaxed);
+            let found = if COUNT_BYTES {
+                human(found)
+            } else {
+                count(found, "item")
+            };
+            format!(
+                "{}  counting... {found} found, {seconds:.1} s",
+                marquee(tick)
+            )
+        } else {
+            let mut line = String::new();
+            if with_bar {
+                let done = if COUNT_BYTES {
+                    scan.bytes.load(Relaxed)
+                } else {
+                    scan.files.load(Relaxed) + scan.folders.load(Relaxed)
+                };
+                let total = scan.total.load(Relaxed);
+                let share = if total == 0 {
+                    1.0 // a tree with nothing in it is already done
+                } else {
+                    (done as f64 / total as f64).min(1.0)
+                };
+                line.push_str(&bar(share));
+                line.push_str("  ");
+            }
+            line.push_str(&format!(
+                "scanned {} files in {} folders, {}, {seconds:.1} s",
+                commas(scan.files.load(Relaxed)),
+                commas(scan.folders.load(Relaxed)),
+                human(scan.bytes.load(Relaxed)),
+            ));
+            line
+        };
         width = width.max(line.len());
         eprint!("\r{line:width$}");
         let _ = io::stderr().flush();
     }
     eprint!("\r{:width$}\r", "");
+}
+
+/// With -p, runs before the scan starts: walks the whole tree on `threads` threads,
+/// sharing folders the way the scan does, and adds up what the scan is going to
+/// do, so the bar knows the real total. That is the length of every file (much
+/// like `du`, or uutils' `cp --progress`) when `COUNT_BYTES`, otherwise one per
+/// file and folder. The ticker reads `total` while it grows.
+fn count_total(scan: &Scan, root: &Path, threads: usize) {
+    let stack = Stack::new(vec![root.to_path_buf()]);
+    thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| stack.drain(|folder| count_folder(scan, &folder)));
+        }
+    });
+    scan.counted.store(true, Ordering::Release);
+}
+
+/// Adds what one folder holds to `scan.total` and returns its subfolders.
+fn count_folder(scan: &Scan, folder: &Path) -> Vec<PathBuf> {
+    let mut subfolders = Vec::new();
+    let Ok(listing) = fs::read_dir(folder) else {
+        return subfolders;
+    };
+    // A folder counts as one item, but adds no bytes.
+    let mut found = if COUNT_BYTES { 0 } else { 1 };
+    for item in listing.flatten() {
+        match item.file_type() {
+            Ok(kind) if kind.is_symlink() => {}
+            Ok(kind) if kind.is_dir() => subfolders.push(item.path()),
+            // A file whose length cannot be read is not counted by the scan either.
+            Ok(_) if COUNT_BYTES => found += item.metadata().map_or(0, |meta| meta.len()),
+            Ok(_) => found += 1,
+            Err(_) => {}
+        }
+    }
+    scan.total.fetch_add(found, Relaxed);
+    subfolders
+}
+
+/// The bar while the total is still unknown: a white block bouncing along the
+/// gray track, one step per call.
+fn marquee(tick: usize) -> String {
+    const BLOCK: usize = 6;
+    let span = BAR_WIDTH - BLOCK;
+    let step = tick % (2 * span);
+    let pos = if step <= span { step } else { 2 * span - step };
+    format!(
+        "\x1b[100m{}\x1b[107m{}\x1b[100m{}\x1b[0m",
+        " ".repeat(pos),
+        " ".repeat(BLOCK),
+        " ".repeat(span - pos)
+    )
+}
+
+/// A plain bar: the done part is solid white, the rest a dim gray track.
+/// Drawn as colored spaces (ANSI background colors), so it needs a terminal
+/// that understands them, such as Windows Terminal.
+fn bar(fraction: f64) -> String {
+    let filled = ((fraction * BAR_WIDTH as f64) as usize).min(BAR_WIDTH);
+    format!(
+        "\x1b[107m{}\x1b[100m{}\x1b[0m",
+        " ".repeat(filled),
+        " ".repeat(BAR_WIDTH - filled)
+    )
 }
 
 fn report(scan: &Scan, root: &Path, biggest: Biggest, opts: &Options, took: Duration) {
@@ -347,6 +507,7 @@ fn parse_args() -> Result<Options, String> {
     let mut root = None;
     let mut threads = thread::available_parallelism().map_or(4, |n| n.get());
     let mut top = 20;
+    let mut progress = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -356,6 +517,7 @@ fn parse_args() -> Result<Options, String> {
             }
             Some("-j" | "--threads") => threads = number(args.next(), "--threads")?,
             Some("-n" | "--top") => top = number(args.next(), "--top")?,
+            Some("-p" | "--progress") => progress = true,
             Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option {flag}\n\n{USAGE}"));
             }
@@ -370,6 +532,7 @@ fn parse_args() -> Result<Options, String> {
         root: root.unwrap_or_else(|| PathBuf::from(".")),
         threads,
         top,
+        progress,
     })
 }
 

@@ -1,8 +1,15 @@
 [package]
 name = "sizescan"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.87"
 description = "What takes the space under a folder, scanned on several threads"
+license = "Apache-2.0"
+repository = "https://github.com/KrushnXGIT/sizescan"
+readme = "README.md"
+keywords = ["disk", "usage", "du", "size", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+exclude = ["demo/", "releases/"]
 
 [profile.release]
 opt-level = 3
